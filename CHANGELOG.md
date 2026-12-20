@@ -1,3 +1,9 @@
+## [1.1.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.0.0...v1.1.0) (2026-12-20)
+
+### ✨ New Features
+
+* Reset sleep timer only when starting a new show, preserving remaining time on pause ([5b545a2](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/5b545a2b500da496171f2aee3446c54d30f56118))
+
 ## 1.0.0 (2026-12-20)
 
 ### ✨ New Features
