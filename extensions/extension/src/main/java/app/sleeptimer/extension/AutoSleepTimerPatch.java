@@ -1,0 +1,530 @@
+package app.sleeptimer.extension;
+
+import android.media.MediaDescription;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+
+import java.lang.ref.WeakReference;
+import java.util.Calendar;
+import java.util.Locale;
+
+/** Runtime logic for the Automatic podcast sleep timer Morphe patch. */
+@SuppressWarnings("unused")
+public final class AutoSleepTimerPatch {
+    private static final String TAG = "AutoSleepTimer";
+
+    private static final int FLAG_PODCASTS_ONLY = 1;
+    private static final int FLAG_PAUSE_RESETS_TIMER = 1 << 1;
+    private static final int FLAG_DEBUG_LOGGING = 1 << 2;
+
+    /** Short cooldown after auto-pausing to ignore synchronous STATE_PLAYING callbacks. */
+    private static final long AUTO_PAUSE_COOLDOWN_MS = 5_000L;
+
+    private static final Handler HANDLER = new Handler(Looper.getMainLooper());
+    private static final Object LOCK = new Object();
+
+    private static WeakReference<MediaSession> sessionRef;
+    private static MediaSession.Token sessionToken;
+    private static MediaMetadata metadata;
+
+    private static boolean podcastsOnly = true;
+    private static boolean pauseResetsTimer = true;
+    private static boolean debugLogging;
+    private static int startMinuteOfDay = 22 * 60;
+    private static int endMinuteOfDay = 6 * 60;
+    private static int durationMinutes = 30;
+    private static int minDurationMinutes;
+
+    private static Runnable cutoffRunnable;
+    private static Runnable pauseRunnable;
+    private static long pauseAtElapsedMs;
+    private static long lastAutoPauseElapsedMs;
+    private static boolean timerRunning;
+
+    private AutoSleepTimerPatch() {}
+
+    /**
+     * Called with values baked in at patch time from Morphe Manager.
+     *
+     * @param startMinute Start of active window in minutes since midnight (0..1439).
+     * @param endMinute   End of active window in minutes since midnight (0..1439). If equal to
+     *                    {@code startMinute}, the timer is active all day.
+     * @param duration    Playback duration before pausing (1..180 minutes).
+     * @param minDuration Optional duration fallback in minutes (0 disables fallback).
+     * @param flags       Bitmask of {@code FLAG_*} constants.
+     */
+    public static void configure(int startMinute, int endMinute, int duration, int minDuration, int flags) {
+        synchronized (LOCK) {
+            startMinuteOfDay = clamp(startMinute, 0, 1439);
+            endMinuteOfDay = clamp(endMinute, 0, 1439);
+            durationMinutes = clamp(duration, 1, 180);
+            minDurationMinutes = clamp(minDuration, 0, 300);
+            podcastsOnly = (flags & FLAG_PODCASTS_ONLY) != 0;
+            pauseResetsTimer = (flags & FLAG_PAUSE_RESETS_TIMER) != 0;
+            debugLogging = (flags & FLAG_DEBUG_LOGGING) != 0;
+        }
+    }
+
+    /** Called immediately before YouTube Music publishes metadata to Android's MediaSession. */
+    public static void onSetMetadata(MediaSession mediaSession, MediaMetadata currentMetadata) {
+        if (mediaSession == null) return;
+        MediaSession.Token incomingToken = safeGetToken(mediaSession);
+        if (incomingToken == null) return;
+
+        boolean isPodcastItem;
+        synchronized (LOCK) {
+            if (sessionToken == null || !sessionToken.equals(incomingToken)) {
+                cancelPendingLocked("session changed");
+                sessionRef = new WeakReference<>(mediaSession);
+                sessionToken = incomingToken;
+            } else {
+                sessionRef = new WeakReference<>(mediaSession);
+            }
+
+            metadata = currentMetadata;
+            if (currentMetadata == null) {
+                cancelPendingLocked("metadata cleared");
+                return;
+            }
+
+            if (debugLogging) {
+                logMetadataLocked(currentMetadata);
+            }
+            isPodcastItem = isPodcastLocked(currentMetadata);
+        }
+
+        if (debugLogging) {
+            log("onSetMetadata: isPodcast=" + isPodcastItem);
+        }
+        evaluate(mediaSession, null);
+    }
+
+    /** Called immediately before YouTube Music publishes a playback state update. */
+    public static void onPlaybackState(MediaSession mediaSession, PlaybackState state) {
+        if (mediaSession == null) return;
+        evaluate(mediaSession, state);
+    }
+
+    private static void evaluate(MediaSession callerSession, PlaybackState suppliedState) {
+        final MediaSession activeSession;
+        final MediaMetadata currentMetadata;
+        final boolean onlyPodcasts;
+        final boolean resetOnPause;
+        final boolean podcastMatch;
+
+        synchronized (LOCK) {
+            MediaSession storedSession = sessionRef == null ? null : sessionRef.get();
+            MediaSession.Token callerToken = callerSession == null ? null : safeGetToken(callerSession);
+
+            if (callerSession != null && callerToken != null) {
+                if (sessionToken != null && !sessionToken.equals(callerToken)) {
+                    // Ignore state updates from unrelated/secondary MediaSessions (e.g. Cast).
+                    return;
+                }
+                activeSession = callerSession;
+                if (storedSession == null) {
+                    sessionRef = new WeakReference<>(callerSession);
+                    sessionToken = callerToken;
+                }
+            } else {
+                activeSession = storedSession;
+            }
+
+            currentMetadata = metadata;
+            if (activeSession == null || currentMetadata == null) {
+                return;
+            }
+
+            onlyPodcasts = podcastsOnly;
+            resetOnPause = pauseResetsTimer;
+            podcastMatch = !onlyPodcasts || isPodcastLocked(currentMetadata);
+            if (!podcastMatch) {
+                cancelPendingLocked("non-podcast item");
+                return;
+            }
+        }
+
+        PlaybackState state = suppliedState;
+        if (state == null) {
+            try {
+                state = activeSession.getController().getPlaybackState();
+            } catch (RuntimeException ignored) {
+                return;
+            }
+        }
+        if (state == null) return;
+
+        int playbackState = state.getState();
+        if (isPausedOrStopped(playbackState)) {
+            synchronized (LOCK) {
+                cancelCutoffLocked();
+                if (resetOnPause && timerRunning) {
+                    cancelTimerLocked("playback paused/stopped (state=" + playbackState + ")");
+                }
+            }
+            return;
+        }
+
+        if (playbackState != PlaybackState.STATE_PLAYING) {
+            // Keep existing timers intact during buffering, connecting, seeking, or track skips.
+            return;
+        }
+
+        long nowElapsed = SystemClock.elapsedRealtime();
+        synchronized (LOCK) {
+            if (lastAutoPauseElapsedMs != 0L && nowElapsed - lastAutoPauseElapsedMs < AUTO_PAUSE_COOLDOWN_MS) {
+                return;
+            }
+
+            long delayUntilWindowStart = millisUntilWindowStartLocked();
+            if (delayUntilWindowStart > 0L) {
+                // Outside the active window: wait until window start (cancel any stale sleep timer).
+                cancelTimerLocked("outside active window");
+                scheduleCutoffLocked(delayUntilWindowStart);
+                return;
+            }
+
+            cancelCutoffLocked();
+
+            if (timerRunning) {
+                if (nowElapsed >= pauseAtElapsedMs) {
+                    // Catch up immediately if Doze delayed the Handler callback past the deadline.
+                    triggerPauseLocked(activeSession, "caught up past deadline");
+                }
+                return;
+            }
+
+            long durationMs = durationMinutes * 60_000L;
+            pauseAtElapsedMs = nowElapsed + durationMs;
+            timerRunning = true;
+            final long scheduledDeadline = pauseAtElapsedMs;
+            final MediaSession.Token expectedToken = sessionToken;
+
+            Runnable task = new Runnable() {
+                @Override
+                public void run() {
+                    handlePauseTick(expectedToken, scheduledDeadline, this);
+                }
+            };
+            pauseRunnable = task;
+            HANDLER.postDelayed(task, durationMs);
+            if (debugLogging) {
+                log("Timer armed for " + durationMinutes + " min");
+            }
+        }
+    }
+
+    private static void handlePauseTick(MediaSession.Token expectedToken, long deadlineElapsedMs, Runnable self) {
+        MediaSession sessionToPause = null;
+        synchronized (LOCK) {
+            if (pauseRunnable != self) return;
+            if (expectedToken == null || !expectedToken.equals(sessionToken)) {
+                cancelTimerLocked("token changed before pause");
+                return;
+            }
+
+            long remaining = deadlineElapsedMs - SystemClock.elapsedRealtime();
+            if (remaining > 500L) {
+                // Reschedule if the callback arrived early.
+                HANDLER.postDelayed(self, remaining);
+                return;
+            }
+
+            MediaSession active = sessionRef == null ? null : sessionRef.get();
+            pauseRunnable = null;
+            timerRunning = false;
+            pauseAtElapsedMs = 0L;
+
+            if (active == null) {
+                if (debugLogging) log("Session released before pause");
+                return;
+            }
+
+            if (podcastsOnly && (metadata == null || !isPodcastLocked(metadata))) {
+                if (debugLogging) log("Skipping pause: current item is no longer a podcast");
+                return;
+            }
+
+            if (millisUntilWindowStartLocked() > 0L) {
+                if (debugLogging) log("Skipping pause: left active window");
+                return;
+            }
+
+            sessionToPause = active;
+        }
+
+        // Check playback state outside LOCK to avoid calling into binder code while holding the monitor.
+        try {
+            PlaybackState state = sessionToPause.getController().getPlaybackState();
+            if (state != null && isPausedOrStopped(state.getState())) {
+                if (debugLogging) log("Skipping pause: playback already paused/stopped");
+                return;
+            }
+            synchronized (LOCK) {
+                lastAutoPauseElapsedMs = SystemClock.elapsedRealtime();
+            }
+            sessionToPause.getController().getTransportControls().pause();
+            if (debugLogging) log("Playback paused by automatic sleep timer");
+        } catch (RuntimeException e) {
+            if (debugLogging) log("Failed to pause session: " + e.getMessage());
+        }
+    }
+
+    private static void triggerPauseLocked(MediaSession activeSession, String reason) {
+        cancelTimerLocked(reason);
+        final MediaSession target = activeSession;
+        final MediaSession.Token expectedToken = sessionToken;
+        lastAutoPauseElapsedMs = SystemClock.elapsedRealtime();
+        HANDLER.post(() -> {
+            synchronized (LOCK) {
+                if (expectedToken == null || !expectedToken.equals(sessionToken)) return;
+            }
+            try {
+                target.getController().getTransportControls().pause();
+                if (debugLogging) log("Playback paused (" + reason + ")");
+            } catch (RuntimeException e) {
+                if (debugLogging) log("Failed to pause session: " + e.getMessage());
+            }
+        });
+    }
+
+    private static void scheduleCutoffLocked(long delayMs) {
+        cancelCutoffLocked();
+        final MediaSession.Token expectedToken = sessionToken;
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                MediaSession session;
+                synchronized (LOCK) {
+                    if (cutoffRunnable != this) return;
+                    cutoffRunnable = null;
+                    if (expectedToken == null || !expectedToken.equals(sessionToken)) return;
+                    long remaining = millisUntilWindowStartLocked();
+                    if (remaining > 500L) {
+                        cutoffRunnable = this;
+                        HANDLER.postDelayed(this, remaining);
+                        return;
+                    }
+                    session = sessionRef == null ? null : sessionRef.get();
+                }
+                if (session != null) {
+                    evaluate(session, null);
+                }
+            }
+        };
+        cutoffRunnable = task;
+        HANDLER.postDelayed(task, delayMs);
+        if (debugLogging) {
+            log("Waiting " + (delayMs / 1000L) + "s until active window start");
+        }
+    }
+
+    /**
+     * Returns 0 when inside the configured local-time window, otherwise milliseconds until the
+     * next window start. Properly handles overnight windows (e.g. 22:00–06:00).
+     */
+    private static long millisUntilWindowStartLocked() {
+        if (startMinuteOfDay == endMinuteOfDay) return 0L;
+
+        Calendar now = Calendar.getInstance();
+        int currentMinute = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+
+        boolean inWindow;
+        if (startMinuteOfDay < endMinuteOfDay) {
+            inWindow = currentMinute >= startMinuteOfDay && currentMinute < endMinuteOfDay;
+        } else {
+            // Cross-midnight window (e.g. 22:00 -> 06:00)
+            inWindow = currentMinute >= startMinuteOfDay || currentMinute < endMinuteOfDay;
+        }
+        if (inWindow) return 0L;
+
+        Calendar target = (Calendar) now.clone();
+        target.set(Calendar.HOUR_OF_DAY, startMinuteOfDay / 60);
+        target.set(Calendar.MINUTE, startMinuteOfDay % 60);
+        target.set(Calendar.SECOND, 0);
+        target.set(Calendar.MILLISECOND, 0);
+        if (target.getTimeInMillis() <= now.getTimeInMillis()) {
+            target.add(Calendar.DAY_OF_YEAR, 1);
+        }
+        return Math.max(0L, target.getTimeInMillis() - now.getTimeInMillis());
+    }
+
+    private static boolean isPausedOrStopped(int state) {
+        return state == PlaybackState.STATE_PAUSED
+            || state == PlaybackState.STATE_STOPPED
+            || state == PlaybackState.STATE_NONE
+            || state == PlaybackState.STATE_ERROR;
+    }
+
+    /**
+     * Detects podcasts using explicit metadata markers first, then YouTube Music ID/URI patterns,
+     * and finally an optional minimum-duration fallback configured by the user.
+     */
+    private static boolean isPodcastLocked(MediaMetadata value) {
+        if (value == null) return false;
+
+        String genre = safeGetString(value, MediaMetadata.METADATA_KEY_GENRE);
+        if (containsPodcastWord(genre)) return true;
+
+        String mediaId = safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_ID);
+        if (mediaId != null && mediaId.toUpperCase(Locale.ROOT).startsWith("MPSP")) return true;
+
+        String mediaUri = safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_URI);
+        if (mediaUri != null) {
+            String uri = mediaUri.toLowerCase(Locale.ROOT);
+            if (uri.contains("/podcast/") || uri.contains("list=mpsp")) return true;
+        }
+
+        Bundle extras = null;
+        try {
+            MediaDescription description = value.getDescription();
+            if (description != null) extras = description.getExtras();
+        } catch (RuntimeException ignored) {
+            // Fall through to duration check.
+        }
+
+        if (extras != null) {
+            for (String key : extras.keySet()) {
+                if (key == null) continue;
+                String normalizedKey = key.toLowerCase(Locale.ROOT);
+                Object item;
+                try {
+                    item = extras.get(key);
+                } catch (RuntimeException ignored) {
+                    continue;
+                }
+                if (normalizedKey.contains("podcast") && isTruthy(item)) return true;
+                if ((normalizedKey.contains("type") || normalizedKey.contains("category")
+                    || normalizedKey.contains("content")) && containsPodcastWord(String.valueOf(item))) {
+                    return true;
+                }
+            }
+        }
+
+        if (minDurationMinutes > 0) {
+            long durationMs = safeGetLong(value, MediaMetadata.METADATA_KEY_DURATION);
+            if (durationMs >= minDurationMinutes * 60_000L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isTruthy(Object value) {
+        if (value == null) return false;
+        if (value instanceof Boolean) return (Boolean) value;
+        if (value instanceof Number) {
+            double d = ((Number) value).doubleValue();
+            return !Double.isNaN(d) && d != 0.0;
+        }
+        if (value instanceof String) {
+            String s = ((String) value).trim().toLowerCase(Locale.ROOT);
+            return !s.isEmpty() && !"false".equals(s) && !"0".equals(s) && !"no".equals(s);
+        }
+        return true;
+    }
+
+    private static boolean containsPodcastWord(String value) {
+        if (value == null) return false;
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.contains("podcast") || lower.contains("episode");
+    }
+
+    private static void logMetadataLocked(MediaMetadata value) {
+        StringBuilder sb = new StringBuilder("Metadata: ");
+        sb.append("genre=").append(safeGetString(value, MediaMetadata.METADATA_KEY_GENRE));
+        sb.append(", mediaId=").append(safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_ID));
+        sb.append(", mediaUri=").append(safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_URI));
+        sb.append(", durationMs=").append(safeGetLong(value, MediaMetadata.METADATA_KEY_DURATION));
+        try {
+            sb.append(", metadataKeys=").append(value.keySet());
+        } catch (RuntimeException ignored) {
+            sb.append(", metadataKeys=<error>");
+        }
+        try {
+            MediaDescription description = value.getDescription();
+            Bundle extras = description == null ? null : description.getExtras();
+            if (extras != null && !extras.isEmpty()) {
+                sb.append(", extras={");
+                boolean first = true;
+                for (String key : extras.keySet()) {
+                    if (!first) sb.append(", ");
+                    first = false;
+                    Object item;
+                    try {
+                        item = extras.get(key);
+                    } catch (RuntimeException ignored) {
+                        item = "<unreadable>";
+                    }
+                    sb.append(key).append('=').append(item);
+                }
+                sb.append('}');
+            }
+        } catch (RuntimeException ignored) {
+            sb.append(", extras=<error>");
+        }
+        log(sb.toString());
+    }
+
+    private static void cancelCutoffLocked() {
+        if (cutoffRunnable != null) {
+            HANDLER.removeCallbacks(cutoffRunnable);
+            cutoffRunnable = null;
+        }
+    }
+
+    private static void cancelTimerLocked(String reason) {
+        if (pauseRunnable != null) {
+            HANDLER.removeCallbacks(pauseRunnable);
+            pauseRunnable = null;
+            if (debugLogging) {
+                log("Timer cancelled: " + reason);
+            }
+        }
+        pauseAtElapsedMs = 0L;
+        timerRunning = false;
+    }
+
+    private static void cancelPendingLocked(String reason) {
+        cancelCutoffLocked();
+        cancelTimerLocked(reason);
+    }
+
+    private static MediaSession.Token safeGetToken(MediaSession mediaSession) {
+        try {
+            return mediaSession.getSessionToken();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String safeGetString(MediaMetadata value, String key) {
+        try {
+            return value.getString(key);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static long safeGetLong(MediaMetadata value, String key) {
+        try {
+            return value.getLong(key);
+        } catch (RuntimeException ignored) {
+            return -1L;
+        }
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static void log(String message) {
+        Log.d(TAG, message);
+    }
+}

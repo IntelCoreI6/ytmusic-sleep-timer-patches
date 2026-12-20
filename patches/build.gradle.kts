@@ -10,17 +10,16 @@ plugins {
     alias(libs.plugins.animalsniffer)
 }
 
-group = "app.template"
+group = "app.sleeptimer"
 
 patches {
-    // TODO: Update this section with your project details.
     about {
-        name = "UserXYZ Patches"
-        description = "Patches for apps I like"
-        source = "git@github.com:UserXYZ/morphe-patches.git"
-        author = "Awesome dev"
-        contact = "na"
-        website = "na"
+        name = "YT Music Sleep Timer Patches"
+        description = "Automatic local-time podcast sleep timer patch for YouTube Music."
+        source = "https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches"
+        author = "IntelCoreI6"
+        contact = ""
+        website = "https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches"
         license = "GPLv3"
     }
 }
