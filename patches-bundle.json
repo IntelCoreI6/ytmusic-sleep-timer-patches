@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-20T13:25:46",
-  "description": "## 1.0.0 (2026-12-20)\n\n### ✨ New Features\n\n* Add automatic podcast sleep timer patch for YouTube Music ([ac84e9c](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/ac84e9cd3d0e5d1e0780b56709bc8581780c8a51))",
-  "download_url": "https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/releases/download/v1.0.0/patches-1.0.0.mpp",
+  "created_at": "2026-12-20T13:33:00",
+  "description": "## [1.1.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.0.0...v1.1.0) (2026-12-20)\n\n### ✨ New Features\n\n* Reset sleep timer only when starting a new show, preserving remaining time on pause ([5b545a2](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/5b545a2b500da496171f2aee3446c54d30f56118))",
+  "download_url": "https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/releases/download/v1.1.0/patches-1.1.0.mpp",
   "signature_download_url": "",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }
