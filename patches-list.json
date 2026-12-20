@@ -1,5 +1,97 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file. If you are not using semantic release, then on every release regenerate this file by running \"./gradlew generatePatchesList\" and commit patches-list.json with patches-bundle.json",
-  "version": "0.0.0",
-  "patches": []
+  "version": "1.0.0",
+  "patches": [
+    {
+      "name": "Automatic podcast sleep timer",
+      "description": "Automatically pauses playback after a chosen duration when a podcast is playing during a selected local-time window.",
+      "default": true,
+      "category": null,
+      "compatiblePackages": [
+        {
+          "packageName": "com.google.android.apps.youtube.music",
+          "name": "YouTube Music",
+          "description": null,
+          "apkFileType": "APK_REQUIRED",
+          "appIconColor": "#FF0000",
+          "signatures": null,
+          "formFactor": "MOBILE",
+          "targets": [
+            {
+              "version": "9.50.51",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": [
+        {
+          "key": "podcastsOnly",
+          "title": "Podcasts only",
+          "description": "Only start the timer for podcast episodes.",
+          "required": false,
+          "type": "kotlin.Boolean",
+          "default": true,
+          "values": null
+        },
+        {
+          "key": "startTime",
+          "title": "Window start (24-hour local time)",
+          "description": "Use HH:mm, for example 22:00. If equal to Window end, the timer is active all day.",
+          "required": false,
+          "type": "kotlin.String",
+          "default": "22:00",
+          "values": null
+        },
+        {
+          "key": "endTime",
+          "title": "Window end (24-hour local time)",
+          "description": "Use HH:mm, for example 06:00. Cross-midnight windows like 22:00–06:00 work after midnight.",
+          "required": false,
+          "type": "kotlin.String",
+          "default": "06:00",
+          "values": null
+        },
+        {
+          "key": "durationMinutes",
+          "title": "Timer duration (minutes)",
+          "description": "How long to play before pausing (1–180 minutes).",
+          "required": false,
+          "type": "kotlin.Int",
+          "default": 30,
+          "values": null
+        },
+        {
+          "key": "pauseResetsTimer",
+          "title": "Reset timer when paused",
+          "description": "Cancel the countdown when playback is paused or stopped so resuming starts a fresh timer.",
+          "required": false,
+          "type": "kotlin.Boolean",
+          "default": true,
+          "values": null
+        },
+        {
+          "key": "minDurationMinutes",
+          "title": "Minimum duration fallback (minutes)",
+          "description": "Optional fallback when podcast metadata is missing (0 = disabled). Items at least this long are treated as podcasts.",
+          "required": false,
+          "type": "kotlin.Int",
+          "default": 0,
+          "values": null
+        },
+        {
+          "key": "debugLogging",
+          "title": "Debug logging",
+          "description": "Log MediaMetadata fields and timer events to logcat under tag AutoSleepTimer.",
+          "required": false,
+          "type": "kotlin.Boolean",
+          "default": false,
+          "values": null
+        }
+      ]
+    }
+  ]
 }
