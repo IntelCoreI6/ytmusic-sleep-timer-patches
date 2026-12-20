@@ -28,7 +28,7 @@ Click the button below, or manually add this repository URL in Morphe Manager (*
 - **Window start** (`22:00`): 24-hour local time (`HH:mm`). If equal to **Window end**, the timer is active all day.
 - **Window end** (`06:00`): 24-hour local time (`HH:mm`). Cross-midnight windows like `22:00`–`06:00` keep working after midnight.
 - **Timer duration (minutes)** (`30`): Integer, `1`–`180`.
-- **Reset timer when paused** (`true`): Cancels the countdown when playback is paused/stopped so resuming starts a fresh timer. Buffering and episode skips keep the timer running.
+- **Reset timer when paused** (`false`): When off (default), pausing preserves the remaining countdown and the timer only resets when you start a new show (episodes of the same show keep the running timer). Turn on to reset the countdown whenever playback is paused or stopped.
 - **Minimum duration fallback (minutes)** (`0` = disabled): Optional fallback (`0`–`300`) that treats items at least this long as podcasts when explicit podcast metadata is missing.
 - **Debug logging** (`false`): Logs `MediaMetadata` keys/extras and timer transitions to `logcat` under tag `AutoSleepTimer`.
 

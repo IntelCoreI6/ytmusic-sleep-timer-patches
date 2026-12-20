@@ -34,7 +34,7 @@ public final class AutoSleepTimerPatch {
     private static MediaMetadata metadata;
 
     private static boolean podcastsOnly = true;
-    private static boolean pauseResetsTimer = true;
+    private static boolean pauseResetsTimer = false;
     private static boolean debugLogging;
     private static int startMinuteOfDay = 22 * 60;
     private static int endMinuteOfDay = 6 * 60;
@@ -44,7 +44,9 @@ public final class AutoSleepTimerPatch {
     private static Runnable cutoffRunnable;
     private static Runnable pauseRunnable;
     private static long pauseAtElapsedMs;
+    private static long pausedRemainingMs;
     private static long lastAutoPauseElapsedMs;
+    private static String activeShowKey;
     private static boolean timerRunning;
 
     private AutoSleepTimerPatch() {}
@@ -80,7 +82,7 @@ public final class AutoSleepTimerPatch {
         boolean isPodcastItem;
         synchronized (LOCK) {
             if (sessionToken == null || !sessionToken.equals(incomingToken)) {
-                cancelPendingLocked("session changed");
+                cancelPendingLocked("session changed", true);
                 sessionRef = new WeakReference<>(mediaSession);
                 sessionToken = incomingToken;
             } else {
@@ -89,7 +91,8 @@ public final class AutoSleepTimerPatch {
 
             metadata = currentMetadata;
             if (currentMetadata == null) {
-                cancelPendingLocked("metadata cleared");
+                cancelCutoffLocked();
+                pauseOrCancelTimerLocked("metadata cleared");
                 return;
             }
 
@@ -97,10 +100,19 @@ public final class AutoSleepTimerPatch {
                 logMetadataLocked(currentMetadata);
             }
             isPodcastItem = isPodcastLocked(currentMetadata);
+            if (!podcastsOnly || isPodcastItem) {
+                String newShowKey = extractShowKey(currentMetadata);
+                if (newShowKey != null) {
+                    if (activeShowKey != null && !activeShowKey.equals(newShowKey)) {
+                        cancelPendingLocked("new show (" + activeShowKey + " -> " + newShowKey + ")", true);
+                    }
+                    activeShowKey = newShowKey;
+                }
+            }
         }
 
         if (debugLogging) {
-            log("onSetMetadata: isPodcast=" + isPodcastItem);
+            log("onSetMetadata: isPodcast=" + isPodcastItem + ", showKey=" + activeShowKey);
         }
         evaluate(mediaSession, null);
     }
@@ -115,7 +127,6 @@ public final class AutoSleepTimerPatch {
         final MediaSession activeSession;
         final MediaMetadata currentMetadata;
         final boolean onlyPodcasts;
-        final boolean resetOnPause;
         final boolean podcastMatch;
 
         synchronized (LOCK) {
@@ -142,10 +153,9 @@ public final class AutoSleepTimerPatch {
             }
 
             onlyPodcasts = podcastsOnly;
-            resetOnPause = pauseResetsTimer;
             podcastMatch = !onlyPodcasts || isPodcastLocked(currentMetadata);
             if (!podcastMatch) {
-                cancelPendingLocked("non-podcast item");
+                cancelPendingLocked("non-podcast item", true);
                 return;
             }
         }
@@ -164,9 +174,7 @@ public final class AutoSleepTimerPatch {
         if (isPausedOrStopped(playbackState)) {
             synchronized (LOCK) {
                 cancelCutoffLocked();
-                if (resetOnPause && timerRunning) {
-                    cancelTimerLocked("playback paused/stopped (state=" + playbackState + ")");
-                }
+                pauseOrCancelTimerLocked("playback paused/stopped (state=" + playbackState + ")");
             }
             return;
         }
@@ -184,8 +192,8 @@ public final class AutoSleepTimerPatch {
 
             long delayUntilWindowStart = millisUntilWindowStartLocked();
             if (delayUntilWindowStart > 0L) {
-                // Outside the active window: wait until window start (cancel any stale sleep timer).
-                cancelTimerLocked("outside active window");
+                // Outside the active window: wait until window start (clear any stale sleep timer).
+                cancelTimerLocked("outside active window", true);
                 scheduleCutoffLocked(delayUntilWindowStart);
                 return;
             }
@@ -200,7 +208,9 @@ public final class AutoSleepTimerPatch {
                 return;
             }
 
-            long durationMs = durationMinutes * 60_000L;
+            long durationMs = pausedRemainingMs > 0L ? pausedRemainingMs : durationMinutes * 60_000L;
+            boolean resumed = pausedRemainingMs > 0L;
+            pausedRemainingMs = 0L;
             pauseAtElapsedMs = nowElapsed + durationMs;
             timerRunning = true;
             final long scheduledDeadline = pauseAtElapsedMs;
@@ -215,7 +225,8 @@ public final class AutoSleepTimerPatch {
             pauseRunnable = task;
             HANDLER.postDelayed(task, durationMs);
             if (debugLogging) {
-                log("Timer armed for " + durationMinutes + " min");
+                log((resumed ? "Timer resumed with " : "Timer armed for ") + (durationMs / 1000L) + "s"
+                    + (activeShowKey != null ? " (show=" + activeShowKey + ")" : ""));
             }
         }
     }
@@ -225,7 +236,7 @@ public final class AutoSleepTimerPatch {
         synchronized (LOCK) {
             if (pauseRunnable != self) return;
             if (expectedToken == null || !expectedToken.equals(sessionToken)) {
-                cancelTimerLocked("token changed before pause");
+                cancelTimerLocked("token changed before pause", true);
                 return;
             }
 
@@ -240,6 +251,7 @@ public final class AutoSleepTimerPatch {
             pauseRunnable = null;
             timerRunning = false;
             pauseAtElapsedMs = 0L;
+            pausedRemainingMs = 0L;
 
             if (active == null) {
                 if (debugLogging) log("Session released before pause");
@@ -277,7 +289,8 @@ public final class AutoSleepTimerPatch {
     }
 
     private static void triggerPauseLocked(MediaSession activeSession, String reason) {
-        cancelTimerLocked(reason);
+        cancelTimerLocked(reason, false);
+        pausedRemainingMs = 0L;
         final MediaSession target = activeSession;
         final MediaSession.Token expectedToken = sessionToken;
         lastAutoPauseElapsedMs = SystemClock.elapsedRealtime();
@@ -472,6 +485,59 @@ public final class AutoSleepTimerPatch {
         log(sb.toString());
     }
 
+    /**
+     * Derives a stable identifier for the current podcast show so switching episodes within
+     * the same show preserves the timer while starting a different show resets it.
+     */
+    private static String extractShowKey(MediaMetadata value) {
+        if (value == null) return null;
+
+        String mediaUri = safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_URI);
+        if (mediaUri != null) {
+            String lower = mediaUri.toLowerCase(Locale.ROOT);
+            int listIdx = lower.indexOf("list=");
+            if (listIdx >= 0) {
+                String tail = lower.substring(listIdx + 5);
+                int ampIdx = tail.indexOf('&');
+                String listId = (ampIdx >= 0 ? tail.substring(0, ampIdx) : tail).trim();
+                if (!listId.isEmpty()) return "list:" + listId;
+            }
+            int podcastIdx = lower.indexOf("/podcast/");
+            if (podcastIdx >= 0) {
+                String tail = lower.substring(podcastIdx + 9);
+                int endIdx = tail.length();
+                int slashIdx = tail.indexOf('/');
+                int queryIdx = tail.indexOf('?');
+                if (slashIdx >= 0) endIdx = Math.min(endIdx, slashIdx);
+                if (queryIdx >= 0) endIdx = Math.min(endIdx, queryIdx);
+                String podcastId = tail.substring(0, endIdx).trim();
+                if (!podcastId.isEmpty()) return "podcast:" + podcastId;
+            }
+        }
+
+        String mediaId = safeGetString(value, MediaMetadata.METADATA_KEY_MEDIA_ID);
+        if (mediaId != null && mediaId.toUpperCase(Locale.ROOT).startsWith("MPSP")) {
+            return "mpsp:" + mediaId.trim().toLowerCase(Locale.ROOT);
+        }
+
+        String album = safeGetString(value, MediaMetadata.METADATA_KEY_ALBUM);
+        if (album != null && !album.trim().isEmpty()) {
+            return "album:" + album.trim().toLowerCase(Locale.ROOT);
+        }
+
+        String albumArtist = safeGetString(value, MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+        if (albumArtist != null && !albumArtist.trim().isEmpty()) {
+            return "albumArtist:" + albumArtist.trim().toLowerCase(Locale.ROOT);
+        }
+
+        String artist = safeGetString(value, MediaMetadata.METADATA_KEY_ARTIST);
+        if (artist != null && !artist.trim().isEmpty()) {
+            return "artist:" + artist.trim().toLowerCase(Locale.ROOT);
+        }
+
+        return null;
+    }
+
     private static void cancelCutoffLocked() {
         if (cutoffRunnable != null) {
             HANDLER.removeCallbacks(cutoffRunnable);
@@ -479,7 +545,27 @@ public final class AutoSleepTimerPatch {
         }
     }
 
-    private static void cancelTimerLocked(String reason) {
+    private static void pauseOrCancelTimerLocked(String reason) {
+        if (!timerRunning) return;
+        if (pauseResetsTimer) {
+            cancelTimerLocked(reason, false);
+            pausedRemainingMs = 0L;
+            return;
+        }
+        long remaining = Math.max(0L, pauseAtElapsedMs - SystemClock.elapsedRealtime());
+        pausedRemainingMs = remaining > 1_000L ? remaining : 0L;
+        if (pauseRunnable != null) {
+            HANDLER.removeCallbacks(pauseRunnable);
+            pauseRunnable = null;
+        }
+        pauseAtElapsedMs = 0L;
+        timerRunning = false;
+        if (debugLogging) {
+            log("Timer paused with " + (pausedRemainingMs / 1000L) + "s remaining (" + reason + ")");
+        }
+    }
+
+    private static void cancelTimerLocked(String reason, boolean resetShow) {
         if (pauseRunnable != null) {
             HANDLER.removeCallbacks(pauseRunnable);
             pauseRunnable = null;
@@ -488,12 +574,16 @@ public final class AutoSleepTimerPatch {
             }
         }
         pauseAtElapsedMs = 0L;
+        pausedRemainingMs = 0L;
         timerRunning = false;
+        if (resetShow) {
+            activeShowKey = null;
+        }
     }
 
-    private static void cancelPendingLocked(String reason) {
+    private static void cancelPendingLocked(String reason, boolean resetShow) {
         cancelCutoffLocked();
-        cancelTimerLocked(reason);
+        cancelTimerLocked(reason, resetShow);
     }
 
     private static MediaSession.Token safeGetToken(MediaSession mediaSession) {

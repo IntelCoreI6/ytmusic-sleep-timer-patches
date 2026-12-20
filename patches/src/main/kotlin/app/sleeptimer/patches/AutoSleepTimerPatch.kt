@@ -88,9 +88,10 @@ val automaticPodcastSleepTimerPatch = patch(
     ) { value -> value == null || value in 1..180 }
     val pauseResetsTimer by booleanOption(
         key = "pauseResetsTimer",
-        default = true,
+        default = false,
         title = "Reset timer when paused",
-        description = "Cancel the countdown when playback is paused or stopped so resuming starts a fresh timer."
+        description = "When off (default), pausing keeps the remaining countdown and only starting a new show resets it. " +
+            "When on, pausing cancels the countdown so resuming starts a fresh timer."
     )
     val minDurationMinutes by intOption(
         key = "minDurationMinutes",
@@ -114,7 +115,7 @@ val automaticPodcastSleepTimerPatch = patch(
 
         var flags = 0
         if (podcastsOnly != false) flags = flags or FLAG_PODCASTS_ONLY
-        if (pauseResetsTimer != false) flags = flags or FLAG_PAUSE_RESETS_TIMER
+        if (pauseResetsTimer == true) flags = flags or FLAG_PAUSE_RESETS_TIMER
         if (debugLogging == true) flags = flags or FLAG_DEBUG_LOGGING
 
         val metadataMethods = MediaSessionSetMetadataFingerprint.matchAllOrNull().orEmpty()
