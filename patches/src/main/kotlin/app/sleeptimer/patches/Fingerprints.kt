@@ -30,3 +30,14 @@ internal object MediaSessionSetPlaybackStateFingerprint : Fingerprint(
         )
     )
 )
+
+/**
+ * Optionally matches Morphe's YouTube Music settings fragment initializer when both
+ * Morphe Patches and this patch are applied together.
+ */
+internal object MorpheMusicPreferenceInitializeFingerprint : Fingerprint(
+    definingClass = "Lapp/morphe/extension/music/settings/preference/MusicPreferenceFragment;",
+    name = "initialize",
+    parameters = listOf(),
+    returnType = "V"
+)

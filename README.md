@@ -32,7 +32,7 @@ Click the button below, or manually add this repository URL in Morphe Manager (*
 - **Minimum duration fallback (minutes)** (`0` = disabled): Optional fallback (`0`–`300`) that treats items at least this long as podcasts when explicit podcast metadata is missing.
 - **Debug logging** (`false`): Logs `MediaMetadata` keys/extras and timer transitions to `logcat` under tag `AutoSleepTimer`.
 
-Changing patch options requires repatching.
+Changing patch-time defaults requires repatching. When patched together with **Morphe Patches** (via Expert Mode), all options are also editable live inside YouTube Music under **Settings → Morphe → Podcast sleep timer** (stored separately in `auto_sleep_timer_prefs`, with a **Reset to patch defaults** action and live status readout).
 
 ### Testing metadata detection on device
 

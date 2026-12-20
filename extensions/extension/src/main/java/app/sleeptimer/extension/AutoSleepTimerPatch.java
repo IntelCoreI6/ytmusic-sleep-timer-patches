@@ -1,5 +1,7 @@
 package app.sleeptimer.extension;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.media.MediaDescription;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -11,6 +13,7 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.util.Calendar;
 import java.util.Locale;
 
@@ -29,10 +32,24 @@ public final class AutoSleepTimerPatch {
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
     private static final Object LOCK = new Object();
 
+    private static Context appContext;
+    private static boolean prefsLoaded;
+
     private static WeakReference<MediaSession> sessionRef;
     private static MediaSession.Token sessionToken;
     private static MediaMetadata metadata;
 
+    // Patch-time defaults (never overwritten by in-app edits).
+    private static boolean defaultPodcastsOnly = true;
+    private static boolean defaultPauseResetsTimer = false;
+    private static boolean defaultDebugLogging;
+    private static int defaultStartMinuteOfDay = 22 * 60;
+    private static int defaultEndMinuteOfDay = 6 * 60;
+    private static int defaultDurationMinutes = 30;
+    private static int defaultMinDurationMinutes;
+
+    // Effective runtime settings (defaults overlaid with SharedPreferences overrides).
+    private static boolean enabled = true;
     private static boolean podcastsOnly = true;
     private static boolean pauseResetsTimer = false;
     private static boolean debugLogging;
@@ -49,28 +66,270 @@ public final class AutoSleepTimerPatch {
     private static String activeShowKey;
     private static boolean timerRunning;
 
+    static final class Snapshot {
+        final boolean enabled;
+        final boolean podcastsOnly;
+        final boolean pauseResetsTimer;
+        final boolean debugLogging;
+        final int startMinuteOfDay;
+        final int endMinuteOfDay;
+        final int durationMinutes;
+        final int minDurationMinutes;
+        final String statusText;
+
+        Snapshot(
+            boolean enabled,
+            boolean podcastsOnly,
+            boolean pauseResetsTimer,
+            boolean debugLogging,
+            int startMinuteOfDay,
+            int endMinuteOfDay,
+            int durationMinutes,
+            int minDurationMinutes,
+            String statusText
+        ) {
+            this.enabled = enabled;
+            this.podcastsOnly = podcastsOnly;
+            this.pauseResetsTimer = pauseResetsTimer;
+            this.debugLogging = debugLogging;
+            this.startMinuteOfDay = startMinuteOfDay;
+            this.endMinuteOfDay = endMinuteOfDay;
+            this.durationMinutes = durationMinutes;
+            this.minDurationMinutes = minDurationMinutes;
+            this.statusText = statusText;
+        }
+    }
+
     private AutoSleepTimerPatch() {}
 
     /**
      * Called with values baked in at patch time from Morphe Manager.
-     *
-     * @param startMinute Start of active window in minutes since midnight (0..1439).
-     * @param endMinute   End of active window in minutes since midnight (0..1439). If equal to
-     *                    {@code startMinute}, the timer is active all day.
-     * @param duration    Playback duration before pausing (1..180 minutes).
-     * @param minDuration Optional duration fallback in minutes (0 disables fallback).
-     * @param flags       Bitmask of {@code FLAG_*} constants.
+     * Updates defaults only; any in-app overrides in SharedPreferences remain intact.
      */
     public static void configure(int startMinute, int endMinute, int duration, int minDuration, int flags) {
         synchronized (LOCK) {
-            startMinuteOfDay = clamp(startMinute, 0, 1439);
-            endMinuteOfDay = clamp(endMinute, 0, 1439);
-            durationMinutes = clamp(duration, 1, 180);
-            minDurationMinutes = clamp(minDuration, 0, 300);
-            podcastsOnly = (flags & FLAG_PODCASTS_ONLY) != 0;
-            pauseResetsTimer = (flags & FLAG_PAUSE_RESETS_TIMER) != 0;
-            debugLogging = (flags & FLAG_DEBUG_LOGGING) != 0;
+            defaultStartMinuteOfDay = clamp(startMinute, 0, 1439);
+            defaultEndMinuteOfDay = clamp(endMinute, 0, 1439);
+            defaultDurationMinutes = clamp(duration, 1, 180);
+            defaultMinDurationMinutes = clamp(minDuration, 0, 300);
+            defaultPodcastsOnly = (flags & FLAG_PODCASTS_ONLY) != 0;
+            defaultPauseResetsTimer = (flags & FLAG_PAUSE_RESETS_TIMER) != 0;
+            defaultDebugLogging = (flags & FLAG_DEBUG_LOGGING) != 0;
+
+            if (!prefsLoaded) {
+                applyDefaultsLocked();
+                loadOverridesLocked(tryResolveContextLocked());
+            }
         }
+    }
+
+    static void attachContext(Context context) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            if (appContext == null) {
+                appContext = app != null ? app : context;
+            }
+            if (!prefsLoaded) {
+                loadOverridesLocked(appContext);
+            }
+        }
+    }
+
+    static Snapshot getSnapshot(Context context) {
+        attachContext(context);
+        synchronized (LOCK) {
+            return new Snapshot(
+                enabled,
+                podcastsOnly,
+                pauseResetsTimer,
+                debugLogging,
+                startMinuteOfDay,
+                endMinuteOfDay,
+                durationMinutes,
+                minDurationMinutes,
+                buildStatusTextLocked()
+            );
+        }
+    }
+
+    static void updateBoolean(Context context, String key, boolean value) {
+        attachContext(context);
+        try {
+            SharedPreferences prefs = AutoSleepTimerSettings.openPrefs(appContext);
+            if (prefs != null) {
+                prefs.edit().putBoolean(key, value).apply();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed saving preference " + key, t);
+        }
+
+        MediaSession sessionToEvaluate = null;
+        synchronized (LOCK) {
+            switch (key) {
+                case AutoSleepTimerSettings.KEY_ENABLED:
+                    enabled = value;
+                    if (!value) {
+                        cancelPendingLocked("disabled in settings", true);
+                    }
+                    break;
+                case AutoSleepTimerSettings.KEY_PODCASTS_ONLY:
+                    podcastsOnly = value;
+                    break;
+                case AutoSleepTimerSettings.KEY_PAUSE_RESETS_TIMER:
+                    pauseResetsTimer = value;
+                    if (value && !timerRunning) {
+                        pausedRemainingMs = 0L;
+                    }
+                    break;
+                case AutoSleepTimerSettings.KEY_DEBUG_LOGGING:
+                    debugLogging = value;
+                    break;
+                default:
+                    return;
+            }
+            sessionToEvaluate = sessionRef == null ? null : sessionRef.get();
+        }
+        if (enabled && sessionToEvaluate != null) {
+            evaluate(sessionToEvaluate, null);
+        }
+    }
+
+    static void updateInt(Context context, String key, int value) {
+        attachContext(context);
+        int clamped;
+        MediaSession sessionToEvaluate = null;
+        synchronized (LOCK) {
+            switch (key) {
+                case AutoSleepTimerSettings.KEY_START_MINUTE:
+                    clamped = clamp(value, 0, 1439);
+                    startMinuteOfDay = clamped;
+                    cancelCutoffLocked();
+                    break;
+                case AutoSleepTimerSettings.KEY_END_MINUTE:
+                    clamped = clamp(value, 0, 1439);
+                    endMinuteOfDay = clamped;
+                    cancelCutoffLocked();
+                    break;
+                case AutoSleepTimerSettings.KEY_DURATION_MINUTES:
+                    clamped = clamp(value, 1, 180);
+                    durationMinutes = clamped;
+                    // Re-arm immediately with the newly selected duration.
+                    cancelTimerLocked("duration changed in settings", false);
+                    break;
+                case AutoSleepTimerSettings.KEY_MIN_DURATION_MINUTES:
+                    clamped = clamp(value, 0, 300);
+                    minDurationMinutes = clamped;
+                    break;
+                default:
+                    return;
+            }
+            sessionToEvaluate = sessionRef == null ? null : sessionRef.get();
+        }
+
+        try {
+            SharedPreferences prefs = AutoSleepTimerSettings.openPrefs(appContext);
+            if (prefs != null) {
+                prefs.edit().putInt(key, clamped).apply();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed saving preference " + key, t);
+        }
+
+        if (sessionToEvaluate != null) {
+            evaluate(sessionToEvaluate, null);
+        }
+    }
+
+    static void resetOverrides(Context context) {
+        attachContext(context);
+        try {
+            SharedPreferences prefs = AutoSleepTimerSettings.openPrefs(appContext);
+            if (prefs != null) {
+                prefs.edit().clear().apply();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed clearing preferences", t);
+        }
+
+        MediaSession sessionToEvaluate = null;
+        synchronized (LOCK) {
+            applyDefaultsLocked();
+            cancelPendingLocked("settings reset to defaults", false);
+            sessionToEvaluate = sessionRef == null ? null : sessionRef.get();
+        }
+        if (sessionToEvaluate != null) {
+            evaluate(sessionToEvaluate, null);
+        }
+    }
+
+    private static void applyDefaultsLocked() {
+        enabled = true;
+        podcastsOnly = defaultPodcastsOnly;
+        pauseResetsTimer = defaultPauseResetsTimer;
+        debugLogging = defaultDebugLogging;
+        startMinuteOfDay = defaultStartMinuteOfDay;
+        endMinuteOfDay = defaultEndMinuteOfDay;
+        durationMinutes = defaultDurationMinutes;
+        minDurationMinutes = defaultMinDurationMinutes;
+    }
+
+    private static void loadOverridesLocked(Context context) {
+        if (context == null) return;
+        SharedPreferences prefs = AutoSleepTimerSettings.openPrefs(context);
+        if (prefs == null) return;
+        prefsLoaded = true;
+        enabled = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_ENABLED, true);
+        podcastsOnly = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_PODCASTS_ONLY, defaultPodcastsOnly);
+        pauseResetsTimer = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_PAUSE_RESETS_TIMER, defaultPauseResetsTimer);
+        debugLogging = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_DEBUG_LOGGING, defaultDebugLogging);
+        startMinuteOfDay = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_START_MINUTE, defaultStartMinuteOfDay), 0, 1439);
+        endMinuteOfDay = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_END_MINUTE, defaultEndMinuteOfDay), 0, 1439);
+        durationMinutes = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_DURATION_MINUTES, defaultDurationMinutes), 1, 180);
+        minDurationMinutes = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_MIN_DURATION_MINUTES, defaultMinDurationMinutes), 0, 300);
+    }
+
+    private static Context tryResolveContextLocked() {
+        if (appContext != null) return appContext;
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Method currentApplication = activityThread.getMethod("currentApplication");
+            Object app = currentApplication.invoke(null);
+            if (app instanceof Context) {
+                appContext = ((Context) app).getApplicationContext();
+                if (appContext == null) {
+                    appContext = (Context) app;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Will retry when settings screen opens or on a later metadata update.
+        }
+        return appContext;
+    }
+
+    private static String buildStatusTextLocked() {
+        if (!enabled) return "Disabled";
+        if (timerRunning) {
+            long secs = Math.max(0L, (pauseAtElapsedMs - SystemClock.elapsedRealtime()) / 1000L);
+            return "Active: " + formatRemaining(secs) + " remaining";
+        }
+        if (pausedRemainingMs > 0L) {
+            return "Paused: " + formatRemaining(pausedRemainingMs / 1000L) + " remaining";
+        }
+        long waitMs = millisUntilWindowStartLocked();
+        if (waitMs > 0L) {
+            return "Waiting until " + AutoSleepTimerSettings.formatMinute(startMinuteOfDay);
+        }
+        return "Ready (" + durationMinutes + " min timer)";
+    }
+
+    private static String formatRemaining(long totalSeconds) {
+        long minutes = totalSeconds / 60L;
+        long seconds = totalSeconds % 60L;
+        if (minutes > 0L) {
+            return minutes + "m " + seconds + "s";
+        }
+        return seconds + "s";
     }
 
     /** Called immediately before YouTube Music publishes metadata to Android's MediaSession. */
@@ -81,6 +340,10 @@ public final class AutoSleepTimerPatch {
 
         boolean isPodcastItem;
         synchronized (LOCK) {
+            if (!prefsLoaded) {
+                loadOverridesLocked(tryResolveContextLocked());
+            }
+
             if (sessionToken == null || !sessionToken.equals(incomingToken)) {
                 cancelPendingLocked("session changed", true);
                 sessionRef = new WeakReference<>(mediaSession);
@@ -99,6 +362,11 @@ public final class AutoSleepTimerPatch {
             if (debugLogging) {
                 logMetadataLocked(currentMetadata);
             }
+            if (!enabled) {
+                cancelPendingLocked("disabled in settings", true);
+                return;
+            }
+
             isPodcastItem = isPodcastLocked(currentMetadata);
             if (!podcastsOnly || isPodcastItem) {
                 String newShowKey = extractShowKey(currentMetadata);
@@ -130,6 +398,14 @@ public final class AutoSleepTimerPatch {
         final boolean podcastMatch;
 
         synchronized (LOCK) {
+            if (!prefsLoaded) {
+                loadOverridesLocked(tryResolveContextLocked());
+            }
+            if (!enabled) {
+                cancelPendingLocked("disabled in settings", true);
+                return;
+            }
+
             MediaSession storedSession = sessionRef == null ? null : sessionRef.get();
             MediaSession.Token callerToken = callerSession == null ? null : safeGetToken(callerSession);
 
@@ -186,6 +462,10 @@ public final class AutoSleepTimerPatch {
 
         long nowElapsed = SystemClock.elapsedRealtime();
         synchronized (LOCK) {
+            if (!enabled) {
+                cancelPendingLocked("disabled in settings", true);
+                return;
+            }
             if (lastAutoPauseElapsedMs != 0L && nowElapsed - lastAutoPauseElapsedMs < AUTO_PAUSE_COOLDOWN_MS) {
                 return;
             }
@@ -235,6 +515,10 @@ public final class AutoSleepTimerPatch {
         MediaSession sessionToPause = null;
         synchronized (LOCK) {
             if (pauseRunnable != self) return;
+            if (!enabled) {
+                cancelTimerLocked("disabled in settings", true);
+                return;
+            }
             if (expectedToken == null || !expectedToken.equals(sessionToken)) {
                 cancelTimerLocked("token changed before pause", true);
                 return;
@@ -296,7 +580,7 @@ public final class AutoSleepTimerPatch {
         lastAutoPauseElapsedMs = SystemClock.elapsedRealtime();
         HANDLER.post(() -> {
             synchronized (LOCK) {
-                if (expectedToken == null || !expectedToken.equals(sessionToken)) return;
+                if (!enabled || expectedToken == null || !expectedToken.equals(sessionToken)) return;
             }
             try {
                 target.getController().getTransportControls().pause();
@@ -317,7 +601,7 @@ public final class AutoSleepTimerPatch {
                 synchronized (LOCK) {
                     if (cutoffRunnable != this) return;
                     cutoffRunnable = null;
-                    if (expectedToken == null || !expectedToken.equals(sessionToken)) return;
+                    if (!enabled || expectedToken == null || !expectedToken.equals(sessionToken)) return;
                     long remaining = millisUntilWindowStartLocked();
                     if (remaining > 500L) {
                         cutoffRunnable = this;
@@ -584,6 +868,22 @@ public final class AutoSleepTimerPatch {
     private static void cancelPendingLocked(String reason, boolean resetShow) {
         cancelCutoffLocked();
         cancelTimerLocked(reason, resetShow);
+    }
+
+    private static boolean safeGetBoolean(SharedPreferences prefs, String key, boolean fallback) {
+        try {
+            return prefs.getBoolean(key, fallback);
+        } catch (ClassCastException ignored) {
+            return fallback;
+        }
+    }
+
+    private static int safeGetInt(SharedPreferences prefs, String key, int fallback) {
+        try {
+            return prefs.getInt(key, fallback);
+        } catch (ClassCastException ignored) {
+            return fallback;
+        }
     }
 
     private static MediaSession.Token safeGetToken(MediaSession mediaSession) {

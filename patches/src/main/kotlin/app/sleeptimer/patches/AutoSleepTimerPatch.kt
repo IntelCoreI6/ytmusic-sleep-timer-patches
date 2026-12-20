@@ -8,6 +8,7 @@ import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.stringOption
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.sleeptimer.patches.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
+import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
@@ -15,6 +16,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstructio
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val EXTENSION_CLASS = "Lapp/sleeptimer/extension/AutoSleepTimerPatch;"
+private const val SETTINGS_EXTENSION_CLASS = "Lapp/sleeptimer/extension/AutoSleepTimerSettings;"
 private const val FLAG_PODCASTS_ONLY = 1 shl 0
 private const val FLAG_PAUSE_RESETS_TIMER = 1 shl 1
 private const val FLAG_DEBUG_LOGGING = 1 shl 2
@@ -193,6 +195,34 @@ val automaticPodcastSleepTimerPatch = patch(
         }
         if (playbackHooks == 0) {
             throw PatchException("Could not find any MediaSession.setPlaybackState call sites to hook.")
+        }
+
+        // Optional: add an in-app "Podcast sleep timer" screen inside Morphe Settings when
+        // Morphe Patches is also included in the patched APK (skipped cleanly if standalone).
+        val settingsMethod = MorpheMusicPreferenceInitializeFingerprint.matchOrNull()?.method
+        if (settingsMethod != null) {
+            val instructions = settingsMethod.implementation?.instructions
+            if (instructions != null && instructions.isNotEmpty()) {
+                val toolbarCallIndex = instructions.indexOfFirst { instruction ->
+                    val ref = (instruction as? ReferenceInstruction)?.reference as? MethodReference
+                    ref?.name == "setPreferenceScreenToolbar" &&
+                        ref.returnType == "V" &&
+                        ref.parameterTypes.size == 1 &&
+                        ref.parameterTypes[0].toString() == "Landroid/preference/PreferenceGroup;"
+                }
+                val returnIndex = instructions.indexOfLast { it.opcode == Opcode.RETURN_VOID }
+                val insertIndex = when {
+                    toolbarCallIndex >= 0 -> toolbarCallIndex
+                    returnIndex >= 0 -> returnIndex
+                    else -> -1
+                }
+                if (insertIndex >= 0) {
+                    settingsMethod.addInstructions(
+                        insertIndex,
+                        "invoke-static { p0 }, $SETTINGS_EXTENSION_CLASS->injectPreferences(Landroid/preference/PreferenceFragment;)V"
+                    )
+                }
+            }
         }
     }
 }
