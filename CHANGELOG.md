@@ -1,3 +1,9 @@
+## [1.2.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.1.0...v1.2.0) (2026-12-20)
+
+### ✨ New Features
+
+* Add editable Podcast sleep timer settings screen inside Morphe Settings ([0f76015](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/0f76015ae7cfc404ca8ec5cf3dc06d20798555d3))
+
 ## [1.1.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.0.0...v1.1.0) (2026-12-20)
 
 ### ✨ New Features
