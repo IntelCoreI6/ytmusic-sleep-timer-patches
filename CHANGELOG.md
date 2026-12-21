@@ -1,3 +1,9 @@
+## [1.3.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.2.1...v1.3.0) (2026-12-21)
+
+### ✨ New Features
+
+* Hook YouTube Music built-in sleep timer and native podcast detection ([034e9f6](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/034e9f61c6b50220f2f68038332dc5e7d0637c50))
+
 ## [1.2.1](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.2.0...v1.2.1) (2026-12-21)
 
 ### 🐛 Bug Fixes
