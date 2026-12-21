@@ -6,7 +6,6 @@ import android.app.TimePickerDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
-import android.preference.EditTextPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceFragment;
@@ -15,7 +14,9 @@ import android.preference.PreferenceScreen;
 import android.preference.SwitchPreference;
 import android.text.InputType;
 import android.util.Log;
+import android.view.ContextThemeWrapper;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.util.Locale;
@@ -42,6 +43,9 @@ public final class AutoSleepTimerSettings {
     private static final String PREF_SCREEN_KEY = "auto_sleep_timer_screen";
     private static final String PREF_STATUS_KEY = "auto_sleep_timer_status";
     private static final String PREF_RESET_KEY = "auto_sleep_timer_reset";
+
+    /** Explicit dark dialog theme because YouTube Music's Activity theme leaves legacy dialogs transparent. */
+    private static final int DIALOG_THEME = android.R.style.Theme_DeviceDefault_Dialog_Alert;
 
     private AutoSleepTimerSettings() {}
 
@@ -120,13 +124,10 @@ public final class AutoSleepTimerSettings {
             endTimePref.setPersistent(false);
             scheduleCat.addPreference(endTimePref);
 
-            EditTextPreference durationPref = createIntPreference(
-                activity,
-                "auto_sleep_timer_duration",
-                "Timer duration (minutes)",
-                1,
-                180
-            );
+            Preference durationPref = new Preference(activity);
+            durationPref.setKey("auto_sleep_timer_duration");
+            durationPref.setTitle("Timer duration (minutes)");
+            durationPref.setPersistent(false);
             scheduleCat.addPreference(durationPref);
 
             PreferenceCategory detectionCat = new PreferenceCategory(activity);
@@ -135,13 +136,10 @@ public final class AutoSleepTimerSettings {
             detectionCat.setPersistent(false);
             subScreen.addPreference(detectionCat);
 
-            EditTextPreference minDurationPref = createIntPreference(
-                activity,
-                "auto_sleep_timer_min_duration",
-                "Minimum duration fallback (minutes)",
-                0,
-                300
-            );
+            Preference minDurationPref = new Preference(activity);
+            minDurationPref.setKey("auto_sleep_timer_min_duration");
+            minDurationPref.setTitle("Minimum duration fallback (minutes)");
+            minDurationPref.setPersistent(false);
             detectionCat.addPreference(minDurationPref);
 
             SwitchPreference debugPref = new SwitchPreference(activity);
@@ -170,9 +168,7 @@ public final class AutoSleepTimerSettings {
                     + (allDay ? " (same as end = active all day)" : ""));
                 endTimePref.setSummary(formatMinute(snap.endMinuteOfDay)
                     + (allDay ? " (same as start = active all day)" : ""));
-                durationPref.setText(String.valueOf(snap.durationMinutes));
                 durationPref.setSummary(snap.durationMinutes + " min (1–180)");
-                minDurationPref.setText(String.valueOf(snap.minDurationMinutes));
                 minDurationPref.setSummary(snap.minDurationMinutes == 0
                     ? "Disabled (0–300)"
                     : "Items >= " + snap.minDurationMinutes + " min count as podcasts (0–300)");
@@ -218,45 +214,35 @@ public final class AutoSleepTimerSettings {
             });
 
             durationPref.setOnPreferenceClickListener(pref -> {
-                safeRun(() -> {
-                    AutoSleepTimerPatch.Snapshot snap = AutoSleepTimerPatch.getSnapshot(appContext);
-                    durationPref.setText(String.valueOf(snap.durationMinutes));
-                });
-                return false;
-            });
-            durationPref.setOnPreferenceChangeListener((pref, newValue) -> {
-                Integer parsed = parseBoundedInt(newValue, 1, 180);
-                if (parsed == null) {
-                    toast(activity, "Enter a whole number between 1 and 180");
-                    return false;
-                }
-                AutoSleepTimerPatch.updateInt(appContext, KEY_DURATION_MINUTES, parsed);
-                refreshUi.run();
+                safeRun(() -> showIntPicker(
+                    activity,
+                    appContext,
+                    "Timer duration (minutes)",
+                    KEY_DURATION_MINUTES,
+                    1,
+                    180,
+                    refreshUi
+                ));
                 return true;
             });
 
             minDurationPref.setOnPreferenceClickListener(pref -> {
-                safeRun(() -> {
-                    AutoSleepTimerPatch.Snapshot snap = AutoSleepTimerPatch.getSnapshot(appContext);
-                    minDurationPref.setText(String.valueOf(snap.minDurationMinutes));
-                });
-                return false;
-            });
-            minDurationPref.setOnPreferenceChangeListener((pref, newValue) -> {
-                Integer parsed = parseBoundedInt(newValue, 0, 300);
-                if (parsed == null) {
-                    toast(activity, "Enter a whole number between 0 and 300");
-                    return false;
-                }
-                AutoSleepTimerPatch.updateInt(appContext, KEY_MIN_DURATION_MINUTES, parsed);
-                refreshUi.run();
+                safeRun(() -> showIntPicker(
+                    activity,
+                    appContext,
+                    "Minimum duration fallback (minutes)",
+                    KEY_MIN_DURATION_MINUTES,
+                    0,
+                    300,
+                    refreshUi
+                ));
                 return true;
             });
 
             resetPref.setOnPreferenceClickListener(pref -> {
                 safeRun(() -> {
                     if (isActivityDead(activity)) return;
-                    new AlertDialog.Builder(activity)
+                    new AlertDialog.Builder(activity, DIALOG_THEME)
                         .setTitle("Reset sleep timer settings?")
                         .setMessage("This clears your in-app edits and restores the defaults chosen when patching.")
                         .setNegativeButton(android.R.string.cancel, null)
@@ -277,24 +263,46 @@ public final class AutoSleepTimerSettings {
         }
     }
 
-    private static EditTextPreference createIntPreference(
+    private static void showIntPicker(
         Activity activity,
-        String key,
+        Context appContext,
         String title,
+        String key,
         int min,
-        int max
+        int max,
+        Runnable refreshUi
     ) {
-        EditTextPreference pref = new EditTextPreference(activity);
-        pref.setKey(key);
-        pref.setTitle(title);
-        pref.setDialogTitle(title + " (" + min + "–" + max + ")");
-        pref.setPersistent(false);
-        EditText editText = pref.getEditText();
-        if (editText != null) {
-            editText.setInputType(InputType.TYPE_CLASS_NUMBER);
-            editText.setSingleLine(true);
-        }
-        return pref;
+        if (isActivityDead(activity)) return;
+        AutoSleepTimerPatch.Snapshot snap = AutoSleepTimerPatch.getSnapshot(appContext);
+        int current = KEY_DURATION_MINUTES.equals(key) ? snap.durationMinutes : snap.minDurationMinutes;
+
+        Context themed = new ContextThemeWrapper(activity, DIALOG_THEME);
+        EditText input = new EditText(themed);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setSingleLine(true);
+        input.setText(String.valueOf(current));
+        input.setSelection(input.getText().length());
+
+        int padH = Math.round(24 * activity.getResources().getDisplayMetrics().density);
+        int padV = Math.round(8 * activity.getResources().getDisplayMetrics().density);
+        FrameLayout container = new FrameLayout(themed);
+        container.setPadding(padH, padV, padH, padV);
+        container.addView(input);
+
+        new AlertDialog.Builder(themed)
+            .setTitle(title + " (" + min + "–" + max + ")")
+            .setView(container)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                Integer parsed = parseBoundedInt(input.getText(), min, max);
+                if (parsed == null) {
+                    toast(activity, "Enter a whole number between " + min + " and " + max);
+                    return;
+                }
+                AutoSleepTimerPatch.updateInt(appContext, key, parsed);
+                refreshUi.run();
+            })
+            .show();
     }
 
     private static void showTimePicker(
@@ -308,6 +316,7 @@ public final class AutoSleepTimerSettings {
         int current = isStart ? snap.startMinuteOfDay : snap.endMinuteOfDay;
         TimePickerDialog dialog = new TimePickerDialog(
             activity,
+            DIALOG_THEME,
             (view, hourOfDay, minute) -> {
                 int minuteOfDay = Math.max(0, Math.min(1439, hourOfDay * 60 + minute));
                 AutoSleepTimerPatch.updateInt(
