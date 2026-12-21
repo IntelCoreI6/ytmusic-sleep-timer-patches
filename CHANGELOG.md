@@ -1,3 +1,9 @@
+## [1.2.1](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.2.0...v1.2.1) (2026-12-21)
+
+### 🐛 Bug Fixes
+
+* Use explicit dark dialog theme for sleep timer settings dialogs ([9f0f8e4](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/commit/9f0f8e45b989d615bb8428b0384dcc2dc77ae8b5))
+
 ## [1.2.0](https://github.com/IntelCoreI6/ytmusic-sleep-timer-patches/compare/v1.1.0...v1.2.0) (2026-12-20)
 
 ### ✨ New Features
