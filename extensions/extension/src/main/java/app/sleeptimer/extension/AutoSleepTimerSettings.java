@@ -39,6 +39,7 @@ public final class AutoSleepTimerSettings {
     static final String KEY_PAUSE_RESETS_TIMER = "pause_resets_timer";
     static final String KEY_MIN_DURATION_MINUTES = "min_duration_minutes";
     static final String KEY_DEBUG_LOGGING = "debug_logging";
+    static final String KEY_USE_NATIVE_TIMER = "use_native_timer";
 
     private static final String PREF_SCREEN_KEY = "auto_sleep_timer_screen";
     private static final String PREF_STATUS_KEY = "auto_sleep_timer_status";
@@ -91,6 +92,13 @@ public final class AutoSleepTimerSettings {
             enabledPref.setSummary("Turn the timer on or off without repatching");
             enabledPref.setPersistent(false);
             generalCat.addPreference(enabledPref);
+
+            SwitchPreference useNativePref = new SwitchPreference(activity);
+            useNativePref.setKey("auto_sleep_timer_use_native");
+            useNativePref.setTitle("Use built-in sleep timer");
+            useNativePref.setSummary("Shows YouTube Music's real sleep timer icon and countdown");
+            useNativePref.setPersistent(false);
+            generalCat.addPreference(useNativePref);
 
             SwitchPreference podcastsOnlyPref = new SwitchPreference(activity);
             podcastsOnlyPref.setKey("auto_sleep_timer_podcasts_only");
@@ -159,6 +167,10 @@ public final class AutoSleepTimerSettings {
             Runnable refreshUi = () -> safeRun(() -> {
                 AutoSleepTimerPatch.Snapshot snap = AutoSleepTimerPatch.getSnapshot(appContext);
                 enabledPref.setChecked(snap.enabled);
+                useNativePref.setChecked(snap.useNativeTimer);
+                useNativePref.setSummary(snap.nativeAvailable
+                    ? "Connected to YouTube Music's built-in sleep timer"
+                    : "Built-in controller unavailable; using fallback timer");
                 podcastsOnlyPref.setChecked(snap.podcastsOnly);
                 pauseResetsPref.setChecked(snap.pauseResetsTimer);
                 debugPref.setChecked(snap.debugLogging);
@@ -178,6 +190,13 @@ public final class AutoSleepTimerSettings {
             enabledPref.setOnPreferenceChangeListener((pref, newValue) -> {
                 if (!(newValue instanceof Boolean)) return false;
                 AutoSleepTimerPatch.updateBoolean(appContext, KEY_ENABLED, (Boolean) newValue);
+                refreshUi.run();
+                return true;
+            });
+
+            useNativePref.setOnPreferenceChangeListener((pref, newValue) -> {
+                if (!(newValue instanceof Boolean)) return false;
+                AutoSleepTimerPatch.updateBoolean(appContext, KEY_USE_NATIVE_TIMER, (Boolean) newValue);
                 refreshUi.run();
                 return true;
             });

@@ -25,9 +25,12 @@ public final class AutoSleepTimerPatch {
     private static final int FLAG_PODCASTS_ONLY = 1;
     private static final int FLAG_PAUSE_RESETS_TIMER = 1 << 1;
     private static final int FLAG_DEBUG_LOGGING = 1 << 2;
+    private static final int FLAG_USE_NATIVE_TIMER = 1 << 3;
 
     /** Short cooldown after auto-pausing to ignore synchronous STATE_PLAYING callbacks. */
     private static final long AUTO_PAUSE_COOLDOWN_MS = 5_000L;
+    /** Brief recheck after metadata changes in case PlayerResponse updates slightly later. */
+    private static final long PODCAST_RECHECK_DELAY_MS = 600L;
 
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
     private static final Object LOCK = new Object();
@@ -43,6 +46,7 @@ public final class AutoSleepTimerPatch {
     private static boolean defaultPodcastsOnly = true;
     private static boolean defaultPauseResetsTimer = false;
     private static boolean defaultDebugLogging;
+    private static boolean defaultUseNativeTimer = true;
     private static int defaultStartMinuteOfDay = 22 * 60;
     private static int defaultEndMinuteOfDay = 6 * 60;
     private static int defaultDurationMinutes = 30;
@@ -53,6 +57,7 @@ public final class AutoSleepTimerPatch {
     private static boolean podcastsOnly = true;
     private static boolean pauseResetsTimer = false;
     private static boolean debugLogging;
+    private static boolean useNativeTimer = true;
     private static int startMinuteOfDay = 22 * 60;
     private static int endMinuteOfDay = 6 * 60;
     private static int durationMinutes = 30;
@@ -60,17 +65,23 @@ public final class AutoSleepTimerPatch {
 
     private static Runnable cutoffRunnable;
     private static Runnable pauseRunnable;
+    private static Runnable recheckRunnable;
     private static long pauseAtElapsedMs;
     private static long pausedRemainingMs;
     private static long lastAutoPauseElapsedMs;
     private static String activeShowKey;
     private static boolean timerRunning;
+    private static boolean nativeAutoArmed;
+    private static boolean nativeStartPending;
+    private static boolean userDismissedForCurrentShow;
 
     static final class Snapshot {
         final boolean enabled;
         final boolean podcastsOnly;
         final boolean pauseResetsTimer;
         final boolean debugLogging;
+        final boolean useNativeTimer;
+        final boolean nativeAvailable;
         final int startMinuteOfDay;
         final int endMinuteOfDay;
         final int durationMinutes;
@@ -82,6 +93,8 @@ public final class AutoSleepTimerPatch {
             boolean podcastsOnly,
             boolean pauseResetsTimer,
             boolean debugLogging,
+            boolean useNativeTimer,
+            boolean nativeAvailable,
             int startMinuteOfDay,
             int endMinuteOfDay,
             int durationMinutes,
@@ -92,6 +105,8 @@ public final class AutoSleepTimerPatch {
             this.podcastsOnly = podcastsOnly;
             this.pauseResetsTimer = pauseResetsTimer;
             this.debugLogging = debugLogging;
+            this.useNativeTimer = useNativeTimer;
+            this.nativeAvailable = nativeAvailable;
             this.startMinuteOfDay = startMinuteOfDay;
             this.endMinuteOfDay = endMinuteOfDay;
             this.durationMinutes = durationMinutes;
@@ -115,11 +130,22 @@ public final class AutoSleepTimerPatch {
             defaultPodcastsOnly = (flags & FLAG_PODCASTS_ONLY) != 0;
             defaultPauseResetsTimer = (flags & FLAG_PAUSE_RESETS_TIMER) != 0;
             defaultDebugLogging = (flags & FLAG_DEBUG_LOGGING) != 0;
+            defaultUseNativeTimer = (flags & FLAG_USE_NATIVE_TIMER) != 0;
 
             if (!prefsLoaded) {
                 applyDefaultsLocked();
                 loadOverridesLocked(tryResolveContextLocked());
             }
+        }
+    }
+
+    static void onNativeControllerReady() {
+        final MediaSession sessionToEvaluate;
+        synchronized (LOCK) {
+            sessionToEvaluate = sessionRef == null ? null : sessionRef.get();
+        }
+        if (sessionToEvaluate != null) {
+            runOnMain(() -> evaluate(sessionToEvaluate, null));
         }
     }
 
@@ -144,6 +170,8 @@ public final class AutoSleepTimerPatch {
                 podcastsOnly,
                 pauseResetsTimer,
                 debugLogging,
+                useNativeTimer,
+                NativeSleepTimerBridge.isAvailable(),
                 startMinuteOfDay,
                 endMinuteOfDay,
                 durationMinutes,
@@ -184,6 +212,13 @@ public final class AutoSleepTimerPatch {
                     break;
                 case AutoSleepTimerSettings.KEY_DEBUG_LOGGING:
                     debugLogging = value;
+                    break;
+                case AutoSleepTimerSettings.KEY_USE_NATIVE_TIMER:
+                    if (useNativeTimer != value) {
+                        cancelPendingLocked("timer mode changed in settings", false);
+                        userDismissedForCurrentShow = false;
+                        useNativeTimer = value;
+                    }
                     break;
                 default:
                     return;
@@ -255,6 +290,7 @@ public final class AutoSleepTimerPatch {
         MediaSession sessionToEvaluate = null;
         synchronized (LOCK) {
             applyDefaultsLocked();
+            userDismissedForCurrentShow = false;
             cancelPendingLocked("settings reset to defaults", false);
             sessionToEvaluate = sessionRef == null ? null : sessionRef.get();
         }
@@ -268,6 +304,7 @@ public final class AutoSleepTimerPatch {
         podcastsOnly = defaultPodcastsOnly;
         pauseResetsTimer = defaultPauseResetsTimer;
         debugLogging = defaultDebugLogging;
+        useNativeTimer = defaultUseNativeTimer;
         startMinuteOfDay = defaultStartMinuteOfDay;
         endMinuteOfDay = defaultEndMinuteOfDay;
         durationMinutes = defaultDurationMinutes;
@@ -283,6 +320,7 @@ public final class AutoSleepTimerPatch {
         podcastsOnly = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_PODCASTS_ONLY, defaultPodcastsOnly);
         pauseResetsTimer = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_PAUSE_RESETS_TIMER, defaultPauseResetsTimer);
         debugLogging = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_DEBUG_LOGGING, defaultDebugLogging);
+        useNativeTimer = safeGetBoolean(prefs, AutoSleepTimerSettings.KEY_USE_NATIVE_TIMER, defaultUseNativeTimer);
         startMinuteOfDay = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_START_MINUTE, defaultStartMinuteOfDay), 0, 1439);
         endMinuteOfDay = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_END_MINUTE, defaultEndMinuteOfDay), 0, 1439);
         durationMinutes = clamp(safeGetInt(prefs, AutoSleepTimerSettings.KEY_DURATION_MINUTES, defaultDurationMinutes), 1, 180);
@@ -309,9 +347,33 @@ public final class AutoSleepTimerPatch {
 
     private static String buildStatusTextLocked() {
         if (!enabled) return "Disabled";
+        if (useNativeTimer && NativeSleepTimerBridge.isAvailable()) {
+            int nativeState = NativeSleepTimerBridge.getState();
+            if (nativeState == NativeSleepTimerBridge.STATE_ACTIVE_TIMER) {
+                long remMs = NativeSleepTimerBridge.getRemainingMillis();
+                if (remMs >= 0L) {
+                    return "Active (built-in): " + formatRemaining(remMs / 1000L) + " remaining";
+                }
+                return "Active (built-in timer)";
+            }
+            if (nativeState == NativeSleepTimerBridge.STATE_ACTIVE_END_OF_TRACK) {
+                return "Active (built-in: End of track)";
+            }
+            if (pausedRemainingMs > 0L) {
+                return "Paused: " + formatRemaining(pausedRemainingMs / 1000L) + " remaining";
+            }
+            if (userDismissedForCurrentShow) {
+                return "Cancelled manually for this show";
+            }
+            long waitMs = millisUntilWindowStartLocked();
+            if (waitMs > 0L) {
+                return "Waiting until " + AutoSleepTimerSettings.formatMinute(startMinuteOfDay);
+            }
+            return "Ready (" + durationMinutes + " min • built-in)";
+        }
         if (timerRunning) {
             long secs = Math.max(0L, (pauseAtElapsedMs - SystemClock.elapsedRealtime()) / 1000L);
-            return "Active: " + formatRemaining(secs) + " remaining";
+            return "Active (fallback): " + formatRemaining(secs) + " remaining";
         }
         if (pausedRemainingMs > 0L) {
             return "Paused: " + formatRemaining(pausedRemainingMs / 1000L) + " remaining";
@@ -320,7 +382,7 @@ public final class AutoSleepTimerPatch {
         if (waitMs > 0L) {
             return "Waiting until " + AutoSleepTimerSettings.formatMinute(startMinuteOfDay);
         }
-        return "Ready (" + durationMinutes + " min timer)";
+        return "Ready (" + durationMinutes + " min • fallback)";
     }
 
     private static String formatRemaining(long totalSeconds) {
@@ -372,15 +434,20 @@ public final class AutoSleepTimerPatch {
                 String newShowKey = extractShowKey(currentMetadata);
                 if (newShowKey != null) {
                     if (activeShowKey != null && !activeShowKey.equals(newShowKey)) {
+                        userDismissedForCurrentShow = false;
                         cancelPendingLocked("new show (" + activeShowKey + " -> " + newShowKey + ")", true);
                     }
                     activeShowKey = newShowKey;
                 }
+            } else {
+                // PlayerResponse may lag behind MediaSession metadata; recheck shortly.
+                schedulePodcastRecheckLocked();
             }
         }
 
         if (debugLogging) {
-            log("onSetMetadata: isPodcast=" + isPodcastItem + ", showKey=" + activeShowKey);
+            log("onSetMetadata: isPodcast=" + isPodcastItem + ", showKey=" + activeShowKey
+                + ", nativeAvailable=" + NativeSleepTimerBridge.isAvailable());
         }
         evaluate(mediaSession, null);
     }
@@ -461,6 +528,9 @@ public final class AutoSleepTimerPatch {
         }
 
         long nowElapsed = SystemClock.elapsedRealtime();
+        final boolean useNative;
+        final long durationToArmMs;
+        final boolean resumed;
         synchronized (LOCK) {
             if (!enabled) {
                 cancelPendingLocked("disabled in settings", true);
@@ -472,13 +542,68 @@ public final class AutoSleepTimerPatch {
 
             long delayUntilWindowStart = millisUntilWindowStartLocked();
             if (delayUntilWindowStart > 0L) {
-                // Outside the active window: wait until window start (clear any stale sleep timer).
+                // Outside the active window: wait until window start (clear any stale auto sleep timer).
                 cancelTimerLocked("outside active window", true);
                 scheduleCutoffLocked(delayUntilWindowStart);
                 return;
             }
 
             cancelCutoffLocked();
+
+            useNative = useNativeTimer && NativeSleepTimerBridge.isAvailable();
+            if (useNative) {
+                if (userDismissedForCurrentShow) {
+                    return;
+                }
+                int nativeState = NativeSleepTimerBridge.getState();
+                if (nativeState == NativeSleepTimerBridge.STATE_ACTIVE_TIMER
+                    || nativeState == NativeSleepTimerBridge.STATE_ACTIVE_END_OF_TRACK) {
+                    // Already running (either armed by us or manually configured by the user): leave it alone.
+                    return;
+                }
+                if (nativeStartPending) {
+                    return;
+                }
+                if (nativeAutoArmed) {
+                    // Was armed by us and is now INACTIVE while still playing this show:
+                    // the user manually cancelled it inside YouTube Music.
+                    nativeAutoArmed = false;
+                    pausedRemainingMs = 0L;
+                    userDismissedForCurrentShow = true;
+                    if (debugLogging) {
+                        log("Built-in timer was cancelled manually; skipping re-arm for this show");
+                    }
+                    return;
+                }
+                durationToArmMs = pausedRemainingMs > 0L ? pausedRemainingMs : durationMinutes * 60_000L;
+                resumed = pausedRemainingMs > 0L;
+                pausedRemainingMs = 0L;
+                nativeAutoArmed = true;
+                nativeStartPending = true;
+                final long armMs = durationToArmMs;
+                final boolean wasResumed = resumed;
+                final String show = activeShowKey;
+                runOnMain(() -> {
+                    synchronized (LOCK) {
+                        if (!enabled || !nativeAutoArmed || userDismissedForCurrentShow) {
+                            nativeStartPending = false;
+                            return;
+                        }
+                    }
+                    boolean ok = NativeSleepTimerBridge.startTimerMillis(armMs);
+                    synchronized (LOCK) {
+                        nativeStartPending = false;
+                        if (!ok) {
+                            nativeAutoArmed = false;
+                        }
+                    }
+                    if (ok && debugLogging) {
+                        log((wasResumed ? "Built-in timer resumed with " : "Built-in timer started for ")
+                            + (armMs / 1000L) + "s" + (show != null ? " (show=" + show + ")" : ""));
+                    }
+                });
+                return;
+            }
 
             if (timerRunning) {
                 if (nowElapsed >= pauseAtElapsedMs) {
@@ -488,10 +613,10 @@ public final class AutoSleepTimerPatch {
                 return;
             }
 
-            long durationMs = pausedRemainingMs > 0L ? pausedRemainingMs : durationMinutes * 60_000L;
-            boolean resumed = pausedRemainingMs > 0L;
+            durationToArmMs = pausedRemainingMs > 0L ? pausedRemainingMs : durationMinutes * 60_000L;
+            resumed = pausedRemainingMs > 0L;
             pausedRemainingMs = 0L;
-            pauseAtElapsedMs = nowElapsed + durationMs;
+            pauseAtElapsedMs = nowElapsed + durationToArmMs;
             timerRunning = true;
             final long scheduledDeadline = pauseAtElapsedMs;
             final MediaSession.Token expectedToken = sessionToken;
@@ -503,10 +628,10 @@ public final class AutoSleepTimerPatch {
                 }
             };
             pauseRunnable = task;
-            HANDLER.postDelayed(task, durationMs);
+            HANDLER.postDelayed(task, durationToArmMs);
             if (debugLogging) {
-                log((resumed ? "Timer resumed with " : "Timer armed for ") + (durationMs / 1000L) + "s"
-                    + (activeShowKey != null ? " (show=" + activeShowKey + ")" : ""));
+                log((resumed ? "Fallback timer resumed with " : "Fallback timer armed for ")
+                    + (durationToArmMs / 1000L) + "s" + (activeShowKey != null ? " (show=" + activeShowKey + ")" : ""));
             }
         }
     }
@@ -660,11 +785,14 @@ public final class AutoSleepTimerPatch {
     }
 
     /**
-     * Detects podcasts using explicit metadata markers first, then YouTube Music ID/URI patterns,
-     * and finally an optional minimum-duration fallback configured by the user.
+     * Detects podcasts using YouTube Music's own MUSIC_VIDEO_TYPE_PODCAST_EPISODE check first,
+     * then explicit MediaMetadata markers, and finally the optional minimum-duration fallback.
      */
     private static boolean isPodcastLocked(MediaMetadata value) {
         if (value == null) return false;
+
+        Boolean nativeResult = NativeSleepTimerBridge.isCurrentItemPodcast();
+        if (nativeResult != null && nativeResult) return true;
 
         String genre = safeGetString(value, MediaMetadata.METADATA_KEY_GENRE);
         if (containsPodcastWord(genre)) return true;
@@ -711,6 +839,43 @@ public final class AutoSleepTimerPatch {
             }
         }
         return false;
+    }
+
+    private static void schedulePodcastRecheckLocked() {
+        cancelRecheckLocked();
+        final MediaSession.Token expectedToken = sessionToken;
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                MediaSession session;
+                synchronized (LOCK) {
+                    if (recheckRunnable != this) return;
+                    recheckRunnable = null;
+                    if (!enabled || expectedToken == null || !expectedToken.equals(sessionToken)) return;
+                    session = sessionRef == null ? null : sessionRef.get();
+                }
+                if (session != null) {
+                    evaluate(session, null);
+                }
+            }
+        };
+        recheckRunnable = task;
+        HANDLER.postDelayed(task, PODCAST_RECHECK_DELAY_MS);
+    }
+
+    private static void cancelRecheckLocked() {
+        if (recheckRunnable != null) {
+            HANDLER.removeCallbacks(recheckRunnable);
+            recheckRunnable = null;
+        }
+    }
+
+    private static void runOnMain(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+        } else {
+            HANDLER.post(action);
+        }
     }
 
     private static boolean isTruthy(Object value) {
@@ -830,6 +995,31 @@ public final class AutoSleepTimerPatch {
     }
 
     private static void pauseOrCancelTimerLocked(String reason) {
+        if (nativeAutoArmed && NativeSleepTimerBridge.isAvailable()) {
+            nativeStartPending = false;
+            int nativeState = NativeSleepTimerBridge.getState();
+            if (nativeState == NativeSleepTimerBridge.STATE_ACTIVE_TIMER) {
+                if (pauseResetsTimer) {
+                    pausedRemainingMs = 0L;
+                    nativeAutoArmed = false;
+                    runOnMain(NativeSleepTimerBridge::cancelTimer);
+                    if (debugLogging) log("Built-in timer cancelled on pause (" + reason + ")");
+                } else {
+                    long remaining = NativeSleepTimerBridge.getRemainingMillis();
+                    pausedRemainingMs = remaining > 1_000L ? remaining : 0L;
+                    nativeAutoArmed = false;
+                    runOnMain(NativeSleepTimerBridge::cancelTimer);
+                    if (debugLogging) {
+                        log("Built-in timer paused with " + (pausedRemainingMs / 1000L) + "s remaining (" + reason + ")");
+                    }
+                }
+                return;
+            }
+            if (nativeState == NativeSleepTimerBridge.STATE_INACTIVE) {
+                nativeAutoArmed = false;
+            }
+        }
+
         if (!timerRunning) return;
         if (pauseResetsTimer) {
             cancelTimerLocked(reason, false);
@@ -845,16 +1035,24 @@ public final class AutoSleepTimerPatch {
         pauseAtElapsedMs = 0L;
         timerRunning = false;
         if (debugLogging) {
-            log("Timer paused with " + (pausedRemainingMs / 1000L) + "s remaining (" + reason + ")");
+            log("Fallback timer paused with " + (pausedRemainingMs / 1000L) + "s remaining (" + reason + ")");
         }
     }
 
     private static void cancelTimerLocked(String reason, boolean resetShow) {
+        nativeStartPending = false;
+        if (nativeAutoArmed) {
+            nativeAutoArmed = false;
+            runOnMain(NativeSleepTimerBridge::cancelTimer);
+            if (debugLogging) {
+                log("Built-in timer cancelled: " + reason);
+            }
+        }
         if (pauseRunnable != null) {
             HANDLER.removeCallbacks(pauseRunnable);
             pauseRunnable = null;
             if (debugLogging) {
-                log("Timer cancelled: " + reason);
+                log("Fallback timer cancelled: " + reason);
             }
         }
         pauseAtElapsedMs = 0L;
@@ -867,6 +1065,7 @@ public final class AutoSleepTimerPatch {
 
     private static void cancelPendingLocked(String reason, boolean resetShow) {
         cancelCutoffLocked();
+        cancelRecheckLocked();
         cancelTimerLocked(reason, resetShow);
     }
 

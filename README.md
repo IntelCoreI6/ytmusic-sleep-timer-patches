@@ -24,7 +24,8 @@ Click the button below, or manually add this repository URL in Morphe Manager (*
 
 ## Options & behavior
 
-- **Podcasts only** (`true`): Only arm the sleep timer for podcast episodes.
+- **Podcasts only** (`true`): Only arm the sleep timer for podcast episodes (uses YouTube Music's own `MUSIC_VIDEO_TYPE_PODCAST_EPISODE` check first, with metadata fallback).
+- **Use built-in sleep timer** (`true`): Controls YouTube Music's real sleep timer controller so the sleep timer icon, countdown sheet, `+5 min`, and Cancel buttons work natively. Falls back gracefully to the `MediaSession` timer if unavailable.
 - **Window start** (`22:00`): 24-hour local time (`HH:mm`). If equal to **Window end**, the timer is active all day.
 - **Window end** (`06:00`): 24-hour local time (`HH:mm`). Cross-midnight windows like `22:00`–`06:00` keep working after midnight.
 - **Timer duration (minutes)** (`30`): Integer, `1`–`180`.

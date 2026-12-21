@@ -41,3 +41,20 @@ internal object MorpheMusicPreferenceInitializeFingerprint : Fingerprint(
     parameters = listOf(),
     returnType = "V"
 )
+
+/**
+ * Matches YouTube Music's SleepTimerState enum class initializer (INACTIVE, ACTIVE_TIMER,
+ * ACTIVE_END_OF_TRACK).
+ */
+internal object SleepTimerStateEnumFingerprint : Fingerprint(
+    name = "<clinit>",
+    strings = listOf("INACTIVE", "ACTIVE_TIMER", "ACTIVE_END_OF_TRACK")
+)
+
+/**
+ * Matches YouTube Music's SleepTimerMenu bottom sheet fragment lookup method to resolve the
+ * native MUSIC_VIDEO_TYPE_PODCAST_EPISODE check without hardcoding obfuscated names.
+ */
+internal object SleepTimerMenuFingerprint : Fingerprint(
+    strings = listOf("SLEEP_TIMER_MENU_BOTTOM_SHEET_FRAGMENT")
+)
